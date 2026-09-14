@@ -6,6 +6,7 @@ import asyncio
 import base64
 import contextlib
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -1557,3 +1558,125 @@ async def test_run_turn_ignores_missing_tmux_during_timeout_reap(
 
     assert isinstance(events[0], ExecutorError)
     assert events[0].message == "terminal did not become ready"
+
+
+@pytest.mark.asyncio
+async def test_reap_keeps_event_loop_live_during_slow_kill(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A slow ``kill-session`` must not freeze the rest of the loop.
+
+    Reaping polls for ``tmux.json`` and then shells out to ``tmux``.
+    Run inline, both waits stall every other coroutine, so a session
+    heartbeat cannot advance until cleanup returns.
+    """
+    killed = threading.Event()
+
+    def fail_inject(bridge_dir_arg: Path, *, content: str, timeout_s: float = 30.0) -> None:
+        del bridge_dir_arg, content, timeout_s
+        raise ClaudePromptTimeout("terminal did not become ready")
+
+    def slow_kill(bridge_dir_arg: Path, *, timeout_s: float) -> None:
+        del bridge_dir_arg, timeout_s
+        time.sleep(0.5)
+        killed.set()
+
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", fail_inject)
+    monkeypatch.setattr(claude_native_executor, "kill_session", slow_kill)
+
+    executor = ClaudeNativeExecutor(tmp_path / "bridge")
+    beats = 0
+
+    async def heartbeat() -> None:
+        nonlocal beats
+        while True:
+            await asyncio.sleep(0.01)
+            beats += 1
+
+    pulse = asyncio.create_task(heartbeat())
+    try:
+        events = [
+            event
+            async for event in executor.run_turn(
+                messages=[{"role": "user", "content": "hi"}],
+                tools=[],
+                system_prompt="",
+            )
+        ]
+    finally:
+        pulse.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await pulse
+
+    assert killed.is_set()
+    assert isinstance(events[0], ExecutorError)
+    assert beats > 10, f"heartbeat advanced only {beats} times while the pane was reaped"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_delivery_reaps_despite_repeated_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Cancelling again mid-cleanup must still leave the pane reaped and the lock free."""
+    injecting = threading.Event()
+    release_inject = threading.Event()
+    reaping = threading.Event()
+    release_reap = threading.Event()
+    reaped: list[Path] = []
+
+    def inject(*args: Any, **kwargs: Any) -> None:
+        del args, kwargs
+        injecting.set()
+        assert release_inject.wait(5), "test did not release the in-flight injection"
+
+    def reap(bridge_dir: Path, *, timeout_s: float) -> None:
+        del timeout_s
+        reaping.set()
+        assert release_reap.wait(5), "test did not release the in-flight reap"
+        claude_bridge._check_injection_cancelled()
+        reaped.append(bridge_dir)
+
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", inject)
+    monkeypatch.setattr(claude_native_executor, "kill_session", reap)
+    executor = ClaudeNativeExecutor(tmp_path / "bridge")
+
+    async def deliver() -> None:
+        async for _event in executor.run_turn(
+            messages=[{"role": "user", "content": "hello"}],
+            tools=[],
+            system_prompt="",
+        ):
+            raise AssertionError("cancelled turn emitted a completion")
+
+    task = asyncio.create_task(deliver())
+    try:
+        assert await asyncio.to_thread(injecting.wait, 2)
+        task.cancel()
+        release_inject.set()
+
+        # Cleanup is now in flight in a worker thread; cancel into it again.
+        assert await asyncio.to_thread(reaping.wait, 2)
+        assert not task.done()
+        assert executor._inject_lock.locked(), "lock released before cleanup finished"
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+
+        release_reap.set()
+        await asyncio.wait({task}, timeout=2)
+        assert task.done(), "cancelled delivery did not finish after its reap was released"
+        with pytest.raises(asyncio.CancelledError):
+            task.result()
+        assert reaped == [tmp_path / "bridge"]
+        assert not executor._inject_lock.locked()
+    finally:
+        release_inject.set()
+        release_reap.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.wait({task})
+        with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+            task.result()

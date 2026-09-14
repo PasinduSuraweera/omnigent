@@ -229,7 +229,7 @@ class ClaudeNativeExecutor(Executor):
                 "claude-native: prompt delivery to harness timed out",
                 extra={"session_id": self._request_session_id},
             )
-            cleanup_error = self._reap_failed_turn()
+            cleanup_error = await self._reap_failed_turn()
             message = describe_exception(exc)
             if cleanup_error is not None:
                 message = f"{message} Cleanup also failed: {cleanup_error}"
@@ -258,13 +258,13 @@ class ClaudeNativeExecutor(Executor):
                     await asyncio.shield(worker)
             with contextlib.suppress(Exception, asyncio.CancelledError):
                 worker.result()
-            self._reap_failed_turn()
+            await self._reap_failed_turn()
             raise
 
-    def _reap_failed_turn(self) -> str | None:
+    async def _reap_failed_turn(self) -> str | None:
         """Kill the Claude pane before a delivery timeout becomes ``failed``."""
         try:
-            kill_session(self._bridge_dir, timeout_s=1.0)
+            await self._kill_session_off_loop()
         except TmuxSessionNotAdvertised:
             _logger.debug(
                 "claude-native: timed-out session already disappeared",
@@ -278,6 +278,33 @@ class ClaudeNativeExecutor(Executor):
             )
             return describe_exception(exc)
         return None
+
+    async def _kill_session_off_loop(self) -> None:
+        """
+        Run ``kill-session`` in a worker thread, outlasting repeated cancellation.
+
+        ``kill_session`` blocks twice: it polls for ``tmux.json`` up to
+        ``timeout_s``, then shells out to ``tmux``, which is bounded by
+        the much larger ``_TMUX_SEND_TIMEOUT_S``. Called inline, both
+        waits stall every other coroutine on the loop, the session
+        heartbeat included, so the cleanup runs in a thread instead.
+
+        The caller reaps a turn that is already failing or cancelled, so
+        the shield loop keeps draining the worker while further
+        cancellations arrive: the pane must be gone before the injection
+        lock is released, or the next turn types into a dead terminal.
+
+        :returns: None.
+        :raises TmuxSessionNotAdvertised: If no live session is advertised.
+        :raises RuntimeError: If ``tmux kill-session`` fails unexpectedly.
+        """
+        reaper = asyncio.create_task(
+            asyncio.to_thread(kill_session, self._bridge_dir, timeout_s=1.0)
+        )
+        while not reaper.done():
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await asyncio.shield(reaper)
+        reaper.result()
 
     def _model_command_arg(self, wanted_model: str | None) -> str | None:
         """
